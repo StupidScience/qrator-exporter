@@ -1,0 +1,8 @@
+.env
+.env.*
+.git
+.github
+dist
+vendor
+coverage.out
+REFACTOR_AND_CHECK.md

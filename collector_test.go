@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -223,6 +226,39 @@ func TestCurrentDomainStats(t *testing.T) {
 	}
 }
 
+func TestBillableStatisticsFailureDoesNotFailDomainScrape(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request jsonRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		switch request.Method {
+		case "statistics_current_ip":
+			fmt.Fprint(w, `{"result":{"bandwidth":{"input":10,"passed":20,"output":30},"packets":{"input":40,"passed":50,"output":60},"blacklist":{"qrator":1,"api":2,"waf":3,"custom":4}},"error":null,"id":1}`)
+		case "statistics_current_http":
+			fmt.Fprint(w, `{"result":{"requests":7,"responses":{},"errors":{}},"error":null,"id":1}`)
+		case "statistics_billable":
+			http.Error(w, "billable statistics are unavailable", http.StatusUnavailableForLegalReasons)
+		default:
+			http.Error(w, "unexpected method", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	c := Collector{qratorAPIURL: server.URL, httpClient: server.Client()}
+	stats, err := c.getQratorDomainStats(qratorDomain{ID: 1, Name: "example.test"})
+	if err != nil {
+		t.Fatalf("billable failure must not fail domain scrape: %v", err)
+	}
+	if stats.metrics.bypassedTraffic != 20 || stats.metrics.requestRate != 7 {
+		t.Fatalf("current statistics were not preserved: %#v", stats.metrics)
+	}
+	if stats.metrics.billableTraffic != 0 {
+		t.Fatalf("billable traffic = %v, want 0 when API returns 451", stats.metrics.billableTraffic)
+	}
+}
+
 func TestDescribeDoesNotCallAPI(t *testing.T) {
 	c := &Collector{}
 	c.initMetrics()
@@ -276,5 +312,85 @@ func TestServiceDomainUsesServiceAPIPath(t *testing.T) {
 	pathMu.Unlock()
 	if path != "/service/7" {
 		t.Fatalf("expected service API path, got %q", gotPath)
+	}
+}
+
+func TestParseLogLevel(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  slog.Level
+	}{
+		{name: "default", want: slog.LevelInfo},
+		{name: "debug", value: "debug", want: slog.LevelDebug},
+		{name: "warning", value: "warning", want: slog.LevelWarn},
+		{name: "error", value: "error", want: slog.LevelError},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := parseLogLevel(test.value)
+			if err != nil {
+				t.Fatalf("parse log level: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("log level = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestParseLogLevelRejectsUnknownValue(t *testing.T) {
+	if _, err := parseLogLevel("trace"); err == nil {
+		t.Fatal("expected invalid log level error")
+	}
+}
+
+func TestFailedDomainScrapeLogs(t *testing.T) {
+	const token = "synthetic-test-token"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req jsonRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		switch req.Method {
+		case "domains_get":
+			fmt.Fprint(w, `{"result":[{"name":"example.test","id":42}],"error":null,"id":1}`)
+		case "statistics_get":
+			http.Error(w, r.Header.Get("X-Qrator-Auth"), http.StatusForbidden)
+		default:
+			fmt.Fprintf(w, `{"result":null,"error":"ACLException %s","id":1}`, token)
+		}
+	}))
+	defer server.Close()
+
+	for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+		t.Run(level.String(), func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: level})))
+			collector := Collector{qratorAPIURL: server.URL, httpClient: server.Client(), auth: token}
+			collector.initMetrics()
+			registry := prometheus.NewRegistry()
+			registry.MustRegister(&collector)
+			if _, err := registry.Gather(); err != nil {
+				t.Fatal(err)
+			}
+			output := logs.String()
+			for _, want := range []string{"level=ERROR", "failed to retrieve domain statistics", "domain=example.test", "domain_id=42", "ACLException", "statistics_get returned HTTP 403"} {
+				if !strings.Contains(output, want) {
+					t.Errorf("missing %q in logs", want)
+				}
+			}
+			if strings.Contains(output, token) {
+				t.Error("logs contain the API token")
+			}
+			for _, detail := range []string{"level=DEBUG", "trying legacy method", "api_method=statistics_current_ip", "status=403", "duration="} {
+				if strings.Contains(output, detail) != (level == slog.LevelDebug) {
+					t.Errorf("unexpected visibility of %q at %s", detail, level)
+				}
+			}
+		})
 	}
 }

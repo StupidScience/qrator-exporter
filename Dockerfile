@@ -10,6 +10,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/qrator-exporter .
 
 FROM alpine:3.24
 
+WORKDIR /app
+
 RUN apk add --no-cache ca-certificates=20261020-r0 \
 	&& addgroup -S -g 10001 qrator \
 	&& adduser -S -u 10001 -G qrator qrator

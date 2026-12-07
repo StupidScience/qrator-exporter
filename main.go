@@ -18,6 +18,14 @@ func healthz(response http.ResponseWriter, request *http.Request) {
 }
 
 func main() {
+	if err := loadDotEnv(); err != nil {
+		slog.Error("cannot load dotenv file", "error", err)
+		os.Exit(1)
+	}
+	if err := configureLogging(); err != nil {
+		slog.Error("cannot configure logging", "error", err)
+		os.Exit(1)
+	}
 	apiURL := os.Getenv("QRATOR_API_URL")
 	if apiURL == "" {
 		apiURL = defaultAPIURL
@@ -49,7 +57,7 @@ func main() {
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	slog.Info("starting qrator-exporter", "addr", server.Addr, "api_url", apiURL)
+	slog.Info("starting qrator-exporter", "addr", server.Addr)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		slog.Error("HTTP server stopped", "error", err)
 		os.Exit(1)

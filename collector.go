@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,7 +22,6 @@ const (
 	namespace            = "qrator"
 	requestID            = 1
 	requestTimeout       = 10 * time.Second
-	maxErrorBodyLen      = 4096
 	maxResponseBodyLen   = 16 << 20
 	maxConcurrentDomains = 8
 )
@@ -197,8 +199,10 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	domains, err := c.getQratorDomains()
 	if err != nil {
 		c.failedDomainScrapes.Inc()
+		slog.Error("failed to retrieve domains", "client_id", c.clientID, "error", err)
 	} else {
 		domains = uniqueDomains(domains)
+		slog.Debug("retrieved domains", "client_id", c.clientID, "count", len(domains))
 	}
 
 	var wg sync.WaitGroup
@@ -212,6 +216,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			stats, statsErr := c.getQratorDomainStats(domain)
 			if statsErr != nil {
 				c.failedDomainStatsScrapes.Inc()
+				slog.Error("failed to retrieve domain statistics", "domain", domain.Name, "domain_id", domain.ID, "method_class", domainMethodClass(domain), "error", statsErr)
 				return
 			}
 			c.setDomainMetrics(domain.Name, stats)
@@ -238,6 +243,13 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	ch <- c.totalScrapes
 	ch <- c.failedDomainScrapes
 	ch <- c.failedDomainStatsScrapes
+}
+
+func domainMethodClass(domain qratorDomain) string {
+	if domain.IsService {
+		return "service"
+	}
+	return "domain"
 }
 
 func uniqueDomains(domains []qratorDomain) []qratorDomain {
@@ -289,7 +301,7 @@ func (c *Collector) qratorPostRequest(methodClass string, id int, method string)
 	}
 	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create %s request: %w", method, err)
+		return nil, fmt.Errorf("create %s request: invalid API URL", method)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.auth != "" {
@@ -301,25 +313,38 @@ func (c *Collector) qratorPostRequest(methodClass string, id int, method string)
 	}
 	response, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("execute %s request: %w", method, err)
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		defer response.Body.Close()
-		details, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorBodyLen))
-		if len(details) == 0 {
-			return nil, fmt.Errorf("%s request returned HTTP status %s", method, response.Status)
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err // The URL in url.Error may contain credentials.
 		}
-		return nil, fmt.Errorf("%s request returned HTTP status %s: %s", method, response.Status, strings.TrimSpace(string(details)))
+		return nil, fmt.Errorf("execute %s request: %w", method, err)
 	}
 	return response, nil
 }
 
-func (c *Collector) qratorCall(methodClass string, id int, method string) (json.RawMessage, error) {
+func (c *Collector) qratorCall(methodClass string, id int, method string) (result json.RawMessage, err error) {
+	started := time.Now()
 	response, err := c.qratorPostRequest(methodClass, id, method)
+	defer func() {
+		if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+			return
+		}
+		attrs := []any{"api_method", method, "method_class", methodClass, "entity_id", id, "duration", time.Since(started)}
+		if response != nil {
+			attrs = append(attrs, "status", response.StatusCode)
+		}
+		if err != nil {
+			attrs = append(attrs, "error", err)
+		}
+		slog.Debug("Curator API call", attrs...)
+	}()
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("%s returned HTTP %d %s", method, response.StatusCode, http.StatusText(response.StatusCode))
+	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBodyLen+1))
 	if err != nil {
 		return nil, fmt.Errorf("read %s response: %w", method, err)
@@ -335,7 +360,10 @@ func (c *Collector) qratorCall(methodClass string, id int, method string) (json.
 		return nil, fmt.Errorf("%s response has unexpected id %d", method, envelope.ID)
 	}
 	if message := apiError(envelope.Error); message != "" {
-		return nil, fmt.Errorf("%s API error: %s", method, message)
+		if c.auth != "" {
+			message = strings.ReplaceAll(message, c.auth, "[redacted]")
+		}
+		return nil, fmt.Errorf("%s API error: %.512s", method, message)
 	}
 	return envelope.Result, nil
 }
@@ -348,18 +376,20 @@ func apiError(raw json.RawMessage) string {
 	if json.Unmarshal(raw, &message) == nil {
 		return message
 	}
-	return strings.TrimSpace(string(raw))
+	var details struct{ Message string }
+	if json.Unmarshal(raw, &details) == nil && details.Message != "" {
+		return details.Message
+	}
+	return "unrecognized JSON-RPC error"
 }
 
 func (c *Collector) getQratorDomainStats(domain qratorDomain) (qratorDomainStat, error) {
-	methodClass := "domain"
-	if domain.IsService {
-		methodClass = "service"
-	}
+	methodClass := domainMethodClass(domain)
 	stats, err := c.getCurrentDomainStats(methodClass, domain)
 	if err == nil {
 		return stats, nil
 	}
+	slog.Debug("current domain statistics methods failed, trying legacy method", "domain", domain.Name, "domain_id", domain.ID, "method_class", methodClass, "error", err)
 	legacy, legacyErr := c.getLegacyDomainStats(methodClass, domain)
 	if legacyErr == nil {
 		return legacy, nil
@@ -394,7 +424,11 @@ func (c *Collector) getCurrentDomainStats(methodClass string, domain qratorDomai
 	legacyFound := false
 	for response := range results {
 		if response.err != nil {
-			return qratorDomainStat{}, fmt.Errorf("%s: %w", response.method, response.err)
+			if response.method == "statistics_billable" {
+				slog.Debug("billable statistics unavailable, continuing with other domain metrics", "domain", domain.Name, "domain_id", domain.ID, "method_class", methodClass, "error", response.err)
+				continue
+			}
+			return qratorDomainStat{}, response.err
 		}
 		if value, ok := decodeLegacyStatistics(response.value); ok {
 			legacy = value
@@ -403,16 +437,16 @@ func (c *Collector) getCurrentDomainStats(methodClass string, domain qratorDomai
 		}
 		switch response.method {
 		case "statistics_current_ip":
-			if err := json.Unmarshal(response.value, &currentIP); err != nil {
+			if err := decodeCurrentStatistics(response.value, domain.ID, &currentIP, "bandwidth"); err != nil {
 				return qratorDomainStat{}, fmt.Errorf("decode current IP statistics: %w", err)
 			}
 		case "statistics_current_http":
-			if err := json.Unmarshal(response.value, &currentHTTP); err != nil {
+			if err := decodeCurrentStatistics(response.value, domain.ID, &currentHTTP, "requests"); err != nil {
 				return qratorDomainStat{}, fmt.Errorf("decode current HTTP statistics: %w", err)
 			}
 		case "statistics_billable":
 			if err := json.Unmarshal(response.value, &billable); err != nil {
-				return qratorDomainStat{}, fmt.Errorf("decode billable statistics: %w", err)
+				slog.Debug("billable statistics response could not be decoded, continuing with other domain metrics", "domain", domain.Name, "domain_id", domain.ID, "method_class", methodClass, "error", fmt.Errorf("decode billable statistics: %w", err))
 			}
 		}
 	}
@@ -473,6 +507,20 @@ func (c *Collector) getCurrentDomainStats(methodClass string, domain qratorDomai
 	stats.Result.Reqlonger07S = int(stats.metrics.slowRequests[2])
 	stats.Result.Reqlonger10S = int(stats.metrics.slowRequests[3])
 	return stats, nil
+}
+
+func decodeCurrentStatistics(raw json.RawMessage, resourceID int, target any, directField string) error {
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return err
+	}
+	if value, ok := values[strconv.Itoa(resourceID)]; ok {
+		return json.Unmarshal(value, target)
+	}
+	if _, ok := values[directField]; ok {
+		return json.Unmarshal(raw, target)
+	}
+	return fmt.Errorf("response does not contain resource %d", resourceID)
 }
 
 func decodeLegacyStatistics(raw json.RawMessage) (legacyStatistics, bool) {
@@ -559,7 +607,7 @@ func (c *Collector) qratorCheck() error {
 		return fmt.Errorf("decode ping response: %w", err)
 	}
 	if ping != "pong" {
-		return fmt.Errorf("unexpected ping response %q", ping)
+		return errors.New("unexpected ping response (expected pong)")
 	}
 	return nil
 }
@@ -567,7 +615,7 @@ func (c *Collector) qratorCheck() error {
 func validateAPIURL(apiURL string) error {
 	parsed, err := url.ParseRequestURI(apiURL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return fmt.Errorf("invalid API URL %q", apiURL)
+		return errors.New("invalid API URL")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("unsupported API URL scheme %q", parsed.Scheme)
